@@ -1,0 +1,9 @@
+# libmimalloc-sys compiles the copy of mimalloc that it bundles. This line
+# copies the license of the mimalloc release it builds.
+libmimalloc-sys@0.1.49: c_src/mimalloc/v3/LICENSE
+# The build sets OPENSSL_NO_VENDOR, so openssl-sys links the distro's OpenSSL
+# instead of compiling the copy in openssl-src.
+openssl-sys
+# rayon-core's links key only makes sure that a single copy is linked; it
+# builds no native code.
+rayon-core
