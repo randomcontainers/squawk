@@ -1,0 +1,364 @@
+name: squawk
+title: squawk
+summary: Lints PostgreSQL migrations for statements that take long locks, break running clients or cannot be rerun, and formats SQL files.
+homepage: https://squawkhq.com/
+# squawk is MIT OR Apache-2.0, and so are most of the crates compiled into it;
+# the label takes MIT wherever a crate offers it. openssl, similar and
+# sync_wrapper are Apache-2.0 only, and ryu is Apache-2.0 OR BSL-1.0.
+# curve25519-dalek, ed25519-dalek and subtle are BSD-3-Clause, and
+# encoding_rs includes WHATWG data under it. The ICU4X crates (icu_*, zerovec,
+# yoke and the others in that family) are Unicode-3.0, and unicode-ident
+# includes Unicode data under it. enum-iterator is 0BSD, foldhash is Zlib and
+# simple_asn1 is ISC. libmimalloc-sys compiles Microsoft's mimalloc, which is
+# MIT. The build stops when a crate linked into squawk has a license that this
+# label does not cover (scripts/cargo-licenses.py reads the line). The Rust
+# standard library and the crates it uses are linked in too: MIT or a choice
+# that includes it, with compiler-builtins also under Apache-2.0 WITH
+# LLVM-exception. OpenSSL is the distro's shared library, installed as a
+# package, and keeps its own license.
+license: MIT AND Apache-2.0 AND BSD-3-Clause AND Unicode-3.0 AND 0BSD AND Zlib AND ISC AND Apache-2.0 WITH LLVM-exception
+upstream:
+  source: github-release
+  repository: sbdchd/squawk
+  tag-pattern: '^v(\d+\.\d+\.\d+)$'
+  version-template: '{1}'
+  versioning: semver
+  version: 2.75.0
+  # The release tag is built with its Cargo.lock, and cargo checks every crate
+  # it downloads against the checksum there.
+  git:
+    url: https://github.com/sbdchd/squawk.git
+    tag: v{version}
+    commit: 266ec88b4f07f862950bab46e2b5a60fa65d2769
+  extra-artifacts:
+    # The Rust release manifest, signed with the Rust release key in
+    # keys/rust.gpg. scripts/rust-toolchain.sh installs rustc, cargo,
+    # rust-std and rust-src from the archives it lists, each checked against
+    # the SHA-256 the manifest gives. The reconciler moves version and sha256
+    # to each new stable release once it is a day old.
+    rust-toolchain:
+      version: 1.100.1
+      url: https://static.rust-lang.org/dist/channel-rust-{version}.toml
+      checksums: {url: 'https://static.rust-lang.org/dist/channel-rust-{version}.toml.sha256', algorithm: sha256}
+      signature: https://static.rust-lang.org/dist/channel-rust-{version}.toml.asc
+      sha256: 5b7037aed7436905b9c8ebc5af92554df9e045408a294a8f08f216ff7687d273
+      track:
+        source: html-index
+        url: https://static.rust-lang.org/dist/channel-rust-stable.toml
+        pattern: '^url = "https://static\.rust-lang\.org/dist/(?P<date>\d{4}-\d{2}-\d{2})/rustc-(?P<version>\d+\.\d+\.\d+)-x86_64-unknown-linux-gnu\.tar\.gz"$'
+        versioning: semver
+        cooldown: 1d
+        skip: []
+    # Built from its crate and used only in the build stage. It stores the
+    # list of crates in the squawk binary, where SBOM tools and image scanners
+    # read it. Update version and sha256 together, with the checksum from the
+    # crates.io index.
+    cargo-auditable:
+      version: 0.7.7
+      url: https://static.crates.io/crates/cargo-auditable/cargo-auditable-{version}.crate
+      sha256: ccdd489bc94d1338cd04389a842e00661300331ec915fb376b4810ef7d480b5d
+image:
+  # Without paths squawk reads SQL from standard input, which is empty unless
+  # the container runs with -i, so the image prints the help instead.
+  entrypoint: [squawk]
+  cmd: [--help]
+test:
+  - |
+    squawk --version > version.txt
+    test "$(cat version.txt)" = "squawk $VERSION" \
+      || { echo "expected 'squawk $VERSION', got '$(cat version.txt)'" >&2; exit 1; }
+    squawk --help > help.txt
+    grep -Fqx 'Usage: squawk [OPTIONS] [path]... [COMMAND]' help.txt \
+      || { echo "unexpected help:" >&2; cat help.txt >&2; exit 1; }
+  - |
+    # squawk is linked against the C library and the OpenSSL of the image it
+    # was built in, and its .dep-v0 section lists the crates it was built
+    # from. GNU ld puts the build ID right before the loader's path and tr may
+    # keep its last byte, so the path is matched anywhere in a word.
+    head -c 4096 /usr/local/bin/squawk | LC_ALL=C tr -c 'A-Za-z0-9_./-' '\n' | grep -oE '/lib(64)?/ld-[A-Za-z0-9_.-]+' > loader.txt \
+      || { echo "squawk names no dynamic loader" >&2; exit 1; }
+    loader=$(head -n 1 loader.txt)
+    test -e "$loader" || { echo "squawk needs $loader, which is not in the image" >&2; exit 1; }
+    LC_ALL=C grep -Fq .dep-v0 /usr/local/bin/squawk || { echo "squawk has no .dep-v0 section" >&2; exit 1; }
+    for lib in libssl.so.3 libcrypto.so.3; do
+      LC_ALL=C grep -Fq "$lib" /usr/local/bin/squawk || { echo "squawk does not load $lib" >&2; exit 1; }
+    done
+  - |
+    # The gcc reporter prints one line per problem, with 0-based line and
+    # column numbers. squawk exits with 1 when it reports anything and with 0
+    # when a file is clean. CRLF line endings give the same positions.
+    mkdir lint
+    cd lint || exit 1
+    printf '%s\n' 'ALTER TABLE "core_recipe" ADD COLUMN "foo" integer NOT NULL;' \
+      'ALTER TABLE "core_foo" ADD COLUMN "bar" integer NOT NULL;' 'SELECT 1;' > main.sql
+    cat > want.txt <<'EOF'
+    main.sql:0:0: warning: require-lock-timeout missing `set lock_timeout` before potentially slow `access exclusive` lock operations
+    main.sql:0:0: warning: require-statement-timeout missing `set statement_timeout` before potentially slow operations
+    main.sql:0:26: warning: adding-required-field adding a new column that is `not null` and has no default value to an existing table effectively makes it required
+    main.sql:0:26: warning: prefer-robust-stmts missing `if not exists`, the migration can't be rerun if it fails part way through
+    main.sql:0:43: warning: prefer-bigint-over-int using 32-bit integer fields can result in hitting the max `int` limit
+    main.sql:1:23: warning: adding-required-field adding a new column that is `not null` and has no default value to an existing table effectively makes it required
+    main.sql:1:23: warning: prefer-robust-stmts missing `if not exists`, the migration can't be rerun if it fails part way through
+    main.sql:1:40: warning: prefer-bigint-over-int using 32-bit integer fields can result in hitting the max `int` limit
+    EOF
+    # lint ARGS...: run squawk with ARGS into got.txt and expect exit status 1.
+    lint() {
+      status=0
+      squawk "$@" > got.txt || status=$?
+      test "$status" = 1 || { echo "squawk $*: expected exit status 1, got $status" >&2; cat got.txt >&2; exit 1; }
+    }
+    lint --reporter=gcc main.sql
+    cmp -s want.txt got.txt || { echo "unexpected gcc output:" >&2; cat got.txt >&2; exit 1; }
+    lint check --reporter=gcc main.sql
+    cmp -s want.txt got.txt || { echo "unexpected output from check:" >&2; cat got.txt >&2; exit 1; }
+    printf 'ALTER TABLE "core_recipe" ADD COLUMN "foo" integer NOT NULL;\r\nALTER TABLE "core_foo" ADD COLUMN "bar" integer NOT NULL;\r\nSELECT 1;\r\n' > crlf.sql
+    sed 's/^main\.sql:/crlf.sql:/' want.txt > want-crlf.txt
+    lint --reporter=gcc crlf.sql
+    cmp -s want-crlf.txt got.txt || { echo "unexpected output for CRLF:" >&2; cat got.txt >&2; exit 1; }
+    lint main.sql
+    grep -Fqx 'Found 8 issues in 1 file (checked 1 source file)' got.txt \
+      || { echo "unexpected summary:" >&2; cat got.txt >&2; exit 1; }
+    printf 'select 1;\n' > clean.sql
+    squawk clean.sql > clean.txt
+    printf '\nFound 0 issues in 1 file 🎉\n' > want-clean.txt
+    cmp -s want-clean.txt clean.txt || { echo "unexpected output for a clean file:" >&2; cat clean.txt >&2; exit 1; }
+  - |
+    # The JSON reporter writes one array with every problem, with 1-based
+    # line numbers.
+    mkdir json
+    cd json || exit 1
+    printf ' \n   ALTER TABLE "core_recipe" ADD COLUMN "foo" integer NOT NULL;\nALTER TABLE "core_foo" ADD COLUMN "bar" integer NOT NULL;\nSELECT 1;\n' > main.sql
+    cat > want.json <<'EOF'
+    [{"file":"main.sql","line":1,"column":3,"level":"Warning","message":"missing `set lock_timeout` before potentially slow `access exclusive` lock operations","note":"statement requires: `access exclusive` lock; blocking: reads, writes, schema changes","help":"configure a `lock_timeout` before this statement","rule_name":"require-lock-timeout","column_end":63,"line_end":1},{"file":"main.sql","line":1,"column":3,"level":"Warning","message":"missing `set statement_timeout` before potentially slow operations","note":null,"help":"configure a `statement_timeout` before this statement","rule_name":"require-statement-timeout","column_end":63,"line_end":1},{"file":"main.sql","line":1,"column":29,"level":"Warning","message":"adding a new column that is `not null` and has no default value to an existing table effectively makes it required","note":null,"help":"make the field nullable or add a non-volatile default","rule_name":"adding-required-field","column_end":62,"line_end":1},{"file":"main.sql","line":1,"column":29,"level":"Warning","message":"missing `if not exists`, the migration can't be rerun if it fails part way through","note":null,"help":null,"rule_name":"prefer-robust-stmts","column_end":62,"line_end":1},{"file":"main.sql","line":1,"column":46,"level":"Warning","message":"using 32-bit integer fields can result in hitting the max `int` limit","note":null,"help":"use 64-bit integer values instead to prevent hitting this limit","rule_name":"prefer-bigint-over-int","column_end":53,"line_end":1},{"file":"main.sql","line":2,"column":23,"level":"Warning","message":"adding a new column that is `not null` and has no default value to an existing table effectively makes it required","note":null,"help":"make the field nullable or add a non-volatile default","rule_name":"adding-required-field","column_end":56,"line_end":2},{"file":"main.sql","line":2,"column":23,"level":"Warning","message":"missing `if not exists`, the migration can't be rerun if it fails part way through","note":null,"help":null,"rule_name":"prefer-robust-stmts","column_end":56,"line_end":2},{"file":"main.sql","line":2,"column":40,"level":"Warning","message":"using 32-bit integer fields can result in hitting the max `int` limit","note":null,"help":"use 64-bit integer values instead to prevent hitting this limit","rule_name":"prefer-bigint-over-int","column_end":47,"line_end":2}]
+    EOF
+    status=0
+    squawk --reporter=json main.sql > got.json || status=$?
+    test "$status" = 1 || { echo "expected exit status 1, got $status" >&2; exit 1; }
+    cmp -s want.json got.json || { echo "unexpected JSON:" >&2; cat got.json >&2; exit 1; }
+  - |
+    # A directory is searched for .sql files, without node_modules and the
+    # other directories squawk skips; a quoted pattern is expanded by squawk.
+    # Without paths squawk reads standard input.
+    mkdir -p walk/db/migrations walk/node_modules/pkg
+    printf 'drop table t;\n' > walk/db/migrations/0001_drop.sql
+    printf 'drop table t;\n' > walk/node_modules/pkg/vendored.sql
+    printf 'drop table t;\n' > walk/db/notes.txt
+    drop='0:0: warning: ban-drop-table dropping a table may break existing clients'
+    # lint OUT ARGS...: run squawk with ARGS into OUT and expect exit status 1.
+    lint() {
+      out=$1
+      shift
+      status=0
+      squawk --reporter=gcc "$@" > "$out" || status=$?
+      test "$status" = 1 || { echo "squawk $*: expected exit status 1, got $status" >&2; cat "$out" >&2; exit 1; }
+    }
+    lint walk.txt walk
+    grep -Fqx "walk/db/migrations/0001_drop.sql:$drop" walk.txt \
+      || { echo "expected ban-drop-table in walk/db/migrations/0001_drop.sql, got:" >&2; cat walk.txt >&2; exit 1; }
+    if grep -E 'node_modules|notes' walk.txt >&2; then echo "squawk read files it should skip" >&2; exit 1; fi
+    lint glob.txt 'walk/db/*/*.sql'
+    cmp -s walk.txt glob.txt || { echo "the pattern found other files:" >&2; cat glob.txt >&2; exit 1; }
+    printf 'drop table t;\n' | lint stdin.txt
+    grep -Fqx "stdin:$drop" stdin.txt || { echo "unexpected output for stdin:" >&2; cat stdin.txt >&2; exit 1; }
+    printf 'drop table t;\n' | lint stdin-path.txt --stdin-filepath=db/0002.sql
+    grep -Fqx "db/0002.sql:$drop" stdin-path.txt \
+      || { echo "--stdin-filepath was not used:" >&2; cat stdin-path.txt >&2; exit 1; }
+  - |
+    # .squawk.toml is read from the working directory or the nearest parent
+    # that has one, or from the file that --config names. --exclude replaces
+    # the file's excluded_rules.
+    mkdir -p cfg/sub cfg/old
+    printf 'drop table t;\n' > cfg/drop.sql
+    printf 'drop table t;\n' > cfg/old/0001.sql
+    rule=ban-drop-table
+    # lint OUT ARGS...: run squawk with ARGS into OUT and expect exit status 1.
+    lint() {
+      out=$1
+      shift
+      status=0
+      squawk --reporter=gcc "$@" > "$out" || status=$?
+      test "$status" = 1 || { echo "squawk $*: expected exit status 1, got $status" >&2; cat "$out" >&2; exit 1; }
+    }
+    has() { grep -Fq ": warning: $rule " "$1" || { echo "expected $rule in $1, got:" >&2; cat "$1" >&2; exit 1; }; }
+    lacks() { if grep -F ": warning: $rule " "$1" >&2; then echo "$rule is not excluded in $1" >&2; exit 1; fi; }
+    cd cfg || exit 1
+    lint ../none.txt drop.sql
+    has ../none.txt
+    printf 'excluded_rules = ["ban-drop-table"]\n' > other.toml
+    lint ../config-flag.txt --config other.toml drop.sql
+    lacks ../config-flag.txt
+    printf 'excluded_rules = ["ban-drop-table"]\nexcluded_paths = ["old"]\n' > .squawk.toml
+    cd sub || exit 1
+    lint ../../parent.txt ../drop.sql
+    lacks ../../parent.txt
+    lint ../../exclude-flag.txt --exclude=ban-drop-column ../drop.sql
+    has ../../exclude-flag.txt
+    cd /work/cfg || exit 1
+    lint ../walk.txt --exclude=ban-drop-column .
+    has ../walk.txt
+    if grep -F old/ ../walk.txt >&2; then echo "excluded_paths did not skip old/" >&2; exit 1; fi
+    # A rule name squawk does not know is an error in the file (exit status 1)
+    # and on the command line (exit status 2).
+    mkdir /work/cfg-bad
+    cd /work/cfg-bad || exit 1
+    printf 'drop table t;\n' > drop.sql
+    printf 'excluded_rules = ["no-such-rule"]\n' > .squawk.toml
+    status=0
+    squawk drop.sql > out.txt 2> err.txt || status=$?
+    test "$status" = 1 || { echo "expected exit status 1 for a bad .squawk.toml, got $status" >&2; cat err.txt >&2; exit 1; }
+    grep -q '^Configuration error: ' err.txt || { echo "unexpected error:" >&2; cat err.txt >&2; exit 1; }
+    cd /work/cfg || exit 1
+    status=0
+    squawk --exclude=no-such-rule drop.sql > out.txt 2> err.txt || status=$?
+    test "$status" = 2 || { echo "expected exit status 2 for --exclude=no-such-rule, got $status" >&2; cat err.txt >&2; exit 1; }
+    grep -Fq 'invalid rule name no-such-rule' err.txt || { echo "unexpected error:" >&2; cat err.txt >&2; exit 1; }
+  - |
+    # --pg-version and pg_version change what is reported: a column with a
+    # constant default rewrites the table only before PostgreSQL 11.
+    # --assume-in-transaction and assume_in_transaction treat each file as one
+    # transaction; the concurrent index rule then reports only in a file with
+    # more than one statement. A squawk-ignore comment silences a rule for the next
+    # statement.
+    mkdir pg txn ignore
+    # lint OUT ARGS...: run squawk with ARGS into OUT and expect exit status 1.
+    lint() {
+      out=$1
+      shift
+      status=0
+      squawk --reporter=gcc "$@" > "$out" || status=$?
+      test "$status" = 1 || { echo "squawk $*: expected exit status 1, got $status" >&2; cat "$out" >&2; exit 1; }
+    }
+    # want FILE EXPECTED: FILE has the line that EXPECTED holds.
+    # never FILE TEXT: no line of FILE contains TEXT.
+    want() { grep -Fqx -f "$2" "$1" || { echo "expected in $1: $(cat "$2"), got:" >&2; cat "$1" >&2; exit 1; }; }
+    never() { if grep -F "$2" "$1" >&2; then echo "unexpected in $1: $2" >&2; exit 1; fi; }
+    cat > pg/line.txt <<'EOF'
+    add.sql:0:59: warning: adding-field-with-default adding a column with a volatile default rewrites the table under an `access exclusive` lock
+    EOF
+    cat > txn/line.txt <<'EOF'
+    idx.sql:0:20: warning: ban-concurrent-index-creation-in-transaction while regular index creation can happen inside a transaction, this is not allowed when the `concurrently` option is used
+    EOF
+    printf '%s\n' 'plain.sql:0:0: warning: ban-drop-table dropping a table may break existing clients' > ignore/line.txt
+    cd /work/pg || exit 1
+    printf '%s\n' 'ALTER TABLE "core_recipe" ADD COLUMN "foo" integer DEFAULT 10;' > add.sql
+    lint default.txt add.sql
+    never default.txt adding-field-with-default
+    lint pg10.txt --pg-version=10 add.sql
+    want pg10.txt line.txt
+    lint pg11.txt --pg-version=11.0 add.sql
+    never pg11.txt adding-field-with-default
+    printf 'pg_version = "10.0"\n' > .squawk.toml
+    lint config.txt add.sql
+    want config.txt line.txt
+    lint flag.txt --pg-version=16 add.sql
+    never flag.txt adding-field-with-default
+    cd /work/txn || exit 1
+    printf '%s\n' 'CREATE UNIQUE INDEX CONCURRENTLY "field_name_idx" ON "table_name" ("field_name");' \
+      'ALTER TABLE "table_name" ADD CONSTRAINT "field_name_id" UNIQUE USING INDEX "field_name_idx";' > idx.sql
+    status=0
+    squawk --reporter=gcc idx.sql > default.txt || status=$?
+    test "$status" -le 1 || { echo "unexpected exit status $status" >&2; exit 1; }
+    never default.txt ban-concurrent-index-creation-in-transaction
+    lint flag.txt --assume-in-transaction idx.sql
+    want flag.txt line.txt
+    printf 'assume_in_transaction = true\n' > .squawk.toml
+    lint config.txt idx.sql
+    want config.txt line.txt
+    status=0
+    squawk --reporter=gcc --no-assume-in-transaction idx.sql > off.txt || status=$?
+    test "$status" -le 1 || { echo "unexpected exit status $status" >&2; exit 1; }
+    never off.txt ban-concurrent-index-creation-in-transaction
+    cd /work/ignore || exit 1
+    printf 'drop table t;\n' > plain.sql
+    printf '%s\n' '-- squawk-ignore ban-drop-table' 'drop table t;' > ignored.sql
+    lint plain.txt plain.sql
+    want plain.txt line.txt
+    lint ignored.txt ignored.sql
+    never ignored.txt ban-drop-table
+  - |
+    # Syntax errors are reported as problems, a pattern that matches nothing is
+    # an error, and so are options in the wrong place.
+    mkdir errors
+    cd errors || exit 1
+    printf '\357\273\277select (;\n' > bom.sql
+    status=0
+    squawk --reporter=gcc bom.sql > bom.txt || status=$?
+    test "$status" = 1 || { echo "expected exit status 1 for a syntax error, got $status" >&2; exit 1; }
+    cat > want.txt <<'EOF'
+    bom.sql:0:8: error: syntax-error expected an expression, found `;`
+    bom.sql:0:8: error: syntax-error expected `)`
+    EOF
+    cmp -s want.txt bom.txt || { echo "unexpected output for a syntax error:" >&2; cat bom.txt >&2; exit 1; }
+    status=0
+    squawk missing.sql > out.txt 2> err.txt < /dev/null || status=$?
+    test "$status" = 1 || { echo "expected exit status 1 for a missing file, got $status" >&2; exit 1; }
+    printf '%s\n' 'Failed to find files for provided patterns: ["missing.sql"]' > want-err.txt
+    cmp -s want-err.txt err.txt || { echo "unexpected error:" >&2; cat err.txt >&2; exit 1; }
+    squawk --no-error-on-unmatched-pattern missing.sql > out.txt 2> err.txt < /dev/null
+    cmp -s want-err.txt err.txt || { echo "unexpected message:" >&2; cat err.txt >&2; exit 1; }
+    status=0
+    squawk --reporter=gcc check bom.sql > out.txt 2> err.txt || status=$?
+    test "$status" = 2 || { echo "expected exit status 2 for --reporter before check, got $status" >&2; exit 1; }
+    head -n 1 err.txt > first.txt
+    cat > want-first.txt <<'EOF'
+    error: paths, `--debug`, `--reporter`, and `--stdin-filepath` must come after `check`
+    EOF
+    cmp -s want-first.txt first.txt || { echo "unexpected error:" >&2; cat err.txt >&2; exit 1; }
+  - |
+    # squawk format rewrites files in place, --check lists the files it would
+    # change and --diff prints the changes. Both exit with 1 when a file is
+    # not formatted.
+    mkdir -p fmt/sub
+    printf 'select   1;\n' > fmt/a.sql
+    printf 'select 1;\n' > fmt/b.sql
+    printf 'SELECT a,b from t;\n' > fmt/sub/c.sql
+    cd fmt || exit 1
+    # same FILE TEXT: FILE holds TEXT, with \n for each newline.
+    same() {
+      printf '%b' "$2" > want.out
+      cmp -s want.out "$1" || { echo "unexpected $1:" >&2; cat "$1" >&2; exit 1; }
+    }
+    status=0
+    squawk format --check . > check.out || status=$?
+    test "$status" = 1 || { echo "format --check: expected exit status 1, got $status" >&2; exit 1; }
+    same check.out 'Would reformat: ./a.sql\nWould reformat: ./sub/c.sql\n2 files would be reformatted, 1 file already formatted\n'
+    same a.sql 'select   1;\n'
+    squawk format --check b.sql > check-b.out
+    same check-b.out '1 file already formatted\n'
+    status=0
+    squawk format --diff a.sql b.sql > diff.out 2> diff.err || status=$?
+    test "$status" = 1 || { echo "format --diff: expected exit status 1, got $status" >&2; exit 1; }
+    same diff.out '--- a.sql\n+++ a.sql\n@@ -1 +1 @@\n-select   1;\n+select 1;\n'
+    same diff.err '1 file would be reformatted, 1 file already formatted\n'
+    squawk format . > write.out
+    same write.out '2 files reformatted, 1 file left unchanged\n'
+    same a.sql 'select 1;\n'
+    same sub/c.sql 'select a, b from t;\n'
+    squawk format . > again.out
+    same again.out '3 files left unchanged\n'
+    printf 'SELECT   1;\n' | squawk format > stdin.out
+    same stdin.out 'select 1;\n'
+    status=0
+    squawk --reporter=gcc format > conflict.out 2>&1 || status=$?
+    test "$status" = 2 || { echo "expected exit status 2 for --reporter before format, got $status" >&2; exit 1; }
+  - |
+    # upload-to-github sets up its TLS client, with the image's OpenSSL, before
+    # it connects. Nothing listens on port 9 of the container's loopback, so
+    # the upload fails with an error instead of a crash.
+    mkdir gh
+    printf 'select 1;\n' > gh/ok.sql
+    status=0
+    squawk upload-to-github --github-token=not-a-token --github-api-url=https://127.0.0.1:9 \
+      --github-repo-owner=owner --github-repo-name=repo --github-pr-number=1 gh/ok.sql > gh/out.txt 2> gh/err.txt || status=$?
+    test "$status" = 1 || { echo "expected exit status 1, got $status" >&2; cat gh/err.txt >&2; exit 1; }
+    grep -Fq 'Upload to GitHub failed' gh/err.txt || { echo "unexpected error:" >&2; cat gh/err.txt >&2; exit 1; }
+    if grep -F 'internal error' gh/err.txt >&2; then echo "squawk crashed" >&2; exit 1; fi
+examples:
+  - title: Lint the migrations in a directory
+    command: docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" ghcr.io/randomcontainers/squawk migrations/
+  - title: Lint for PostgreSQL 13, with each file run in a transaction
+    command: docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" ghcr.io/randomcontainers/squawk --pg-version=13 --assume-in-transaction 'migrations/*.sql'
+  - title: Lint SQL from standard input
+    command: docker run --rm -i ghcr.io/randomcontainers/squawk check < migration.sql
+  - title: Check that the SQL files are formatted
+    command: docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" ghcr.io/randomcontainers/squawk format --check .
