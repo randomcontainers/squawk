@@ -203,7 +203,7 @@ Rust comes from static.rust-lang.org. The release manifest named in `package.yml
 
 ## Updates
 
-The project checks the releases of [sbdchd/squawk](https://github.com/sbdchd/squawk/releases) every 15 minutes. A release is picked up once it is 24 hours old. The new version and the commit of its tag are then committed to `package.yml` and the images are rebuilt. Only the newest release is built; tags of older versions stay as they were last built.
+The project checks the releases of [sbdchd/squawk](https://github.com/sbdchd/squawk/releases) several times a day. A release is picked up once it is 24 hours old. The new version and the commit of its tag are then committed to `package.yml` and the images are rebuilt. Only the newest release is built; tags of older versions stay as they were last built.
 
 The Rust release that builds squawk follows Rust's stable channel. Each new stable release is committed to `package.yml` once it is a day old, and the images are rebuilt with it. cargo-auditable is pinned by hand. squawk usually raises its minimum Rust version soon after each Rust release, and a squawk release that needs a newer Rust than the pinned one does not build until the pin moves. A release also waits for a person when it adds a crate under a license that the image's label does not cover, adds a crate without a license file, adds a crate that builds or links native code (one with a `links` key), changes the version of libmimalloc-sys or la-arena, drops borsh or changes its license (see [Licenses](#licenses)), or changes upstream's `.cargo/config.toml`.
 
