@@ -285,8 +285,8 @@ test:
     squawk --reporter=gcc bom.sql > bom.txt || status=$?
     test "$status" = 1 || { echo "expected exit status 1 for a syntax error, got $status" >&2; exit 1; }
     cat > want.txt <<'EOF'
-    bom.sql:0:8: error: syntax-error expected an expression, found `;`
-    bom.sql:0:8: error: syntax-error expected `)`
+    bom.sql:0:8: error: syntax-error expected expression, found `;`
+    bom.sql:0:8: error: syntax-error expected `)`, found `;`
     EOF
     cmp -s want.txt bom.txt || { echo "unexpected output for a syntax error:" >&2; cat bom.txt >&2; exit 1; }
     status=0
