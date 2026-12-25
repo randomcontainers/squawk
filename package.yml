@@ -23,13 +23,13 @@ upstream:
   tag-pattern: '^v(\d+\.\d+\.\d+)$'
   version-template: '{1}'
   versioning: semver
-  version: 2.76.0
+  version: 2.77.0
   # The release tag is built with its Cargo.lock, and cargo checks every crate
   # it downloads against the checksum there.
   git:
     url: https://github.com/sbdchd/squawk.git
     tag: v{version}
-    commit: ebc701b2f2c9e82110eff7524492beb4babd1c0a
+    commit: 4be957aeee523929587b42a36ca2031cc211c4da
   extra-artifacts:
     # The Rust release manifest, signed with the Rust release key in
     # keys/rust.gpg. scripts/rust-toolchain.sh installs rustc, cargo,
